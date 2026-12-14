@@ -12,8 +12,10 @@
 """
 
 import sys
+import json
 import shutil
 from pathlib import Path
+from typing import List, Dict, Any, Optional
 
 # 将项目根目录添加进 sys.path，保证随处可执行
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -25,9 +27,52 @@ from pptx.util import Inches, Pt
 import docx
 
 import config
+from llm.base_provider import BaseLLMProvider
 from storage.metadata_db import MetadataDB
 from storage.vector_store import EmbeddedVectorStore
 from core.agent_core import AgentCore
+
+
+class MockToolCallingLLMProvider(BaseLLMProvider):
+    """用于测试动态 Tool-Calling 调度与退出逻辑的模拟大模型"""
+    def __init__(self, turns_script: List[Dict[str, Any]]) -> None:
+        super().__init__(api_key="mock_key", base_url="http://mock", model_name="mock-model")
+        self.turns_script = turns_script
+        self.call_count = 0
+        self.history_records = []
+
+    def is_available(self) -> bool:
+        return True
+
+    def chat_complete(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        json_mode: bool = False,
+    ) -> str:
+        self.call_count += 1
+        return "【安全兜底强制总结回答】已达最大轮次安全锁限制。"
+
+    def chat_complete_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: str = "auto",
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        json_mode: bool = False,
+    ) -> Dict[str, Any]:
+        idx = self.call_count
+        self.call_count += 1
+        self.history_records.append(messages)
+        if idx < len(self.turns_script):
+            return self.turns_script[idx]
+        return {
+            "content": "【兜底回复】所有预设轮次已结束。",
+            "tool_calls": None,
+            "finish_reason": "stop"
+        }
 
 
 def create_sample_files(temp_dir: Path) -> tuple[Path, Path]:
@@ -563,8 +608,113 @@ def run_all_tests():
         assert not stored_v1_path.exists() or stored_v1_path == stored_v2_path
         print(f"  ✔ 跨格式、跨版本日期文件精准触发双因子版本归纳就地更新: {v2_report['message']}")
 
+        # --- 测试项 18: 基于标准 Tool-Calling 协议的动态 Agent Loop 退出逻辑测试 ---
+        print("\n[测试 18/18] 执行基于标准 Tool-Calling 协议的动态 Agent Loop 退出逻辑测试...")
+
+        # 动态获取已入库文档的 doc_id
+        vad_matches = agent.metadata_db.grep_chunks_by_term("vad")
+        assert len(vad_matches) > 0
+        real_vad_doc_id = vad_matches[0]["doc_id"]
+
+        # 1. 模拟多轮 Tool-Calling 调度: Turn 1 调 grep, Turn 2 调 expand_adjacent, Turn 3 无 tool_calls 退出
+        script_multi_turns = [
+            # Turn 1: 判定缺少 VAD 专有名词，发起 deep_keyword_grep
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_grep_vad",
+                        "type": "function",
+                        "function": {
+                            "name": "deep_keyword_grep",
+                            "arguments": json.dumps({"term": "vad"})
+                        }
+                    }
+                ],
+                "finish_reason": "tool_calls"
+            },
+            # Turn 2: 收到 grep 结果，判定需要扩展相邻章节
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_expand_vad",
+                        "type": "function",
+                        "function": {
+                            "name": "expand_adjacent_chunks",
+                            "arguments": json.dumps({
+                                "doc_id": real_vad_doc_id,
+                                "page_or_slide": "8.1 Phase 1",
+                                "window": 1
+                            })
+                        }
+                    }
+                ],
+                "finish_reason": "tool_calls"
+            },
+            # Turn 3: 证据已充分，不再发起 tool_calls，直接给出 Final Answer 退出循环！
+            {
+                "content": "根据完整技术规范，VAD 第一阶段为 Phase 1 (不启动模块)，第二阶段 Phase 2 支持语音自动拍照。[出处: Device_Sensor_Design_Specification.md, 8.1 Phase 1]",
+                "tool_calls": None,
+                "finish_reason": "stop"
+            }
+        ]
+
+        mock_llm_multi = MockToolCallingLLMProvider(script_multi_turns)
+        agent.llm = mock_llm_multi
+        agent.intent_router.llm = mock_llm_multi
+
+        qa_res_multi = agent.ask("请详述 sensor vad 的完整规划")
+        assert mock_llm_multi.call_count == 3, f"期望恰好在第 3 轮无 tool_calls 时退出，实际调用了 {mock_llm_multi.call_count} 轮"
+        assert "Phase 1" in qa_res_multi["answer"] and "Phase 2" in qa_res_multi["answer"]
+        print(f"  ✔ 多轮交互精准在第 3 轮无 tool_calls 时收敛退出 (实际轮次: {mock_llm_multi.call_count})")
+
+        # 2. 模拟单轮极速退出：初次检索材料充足，模型直接返回最终回答 (0 次 tool_calls)
+        script_single_turn = [
+            {
+                "content": "当前参考材料完全足以回答关于蓝牙MTU的配置，默认是512字节。[出处: 规范.docx]",
+                "tool_calls": None,
+                "finish_reason": "stop"
+            }
+        ]
+        mock_llm_single = MockToolCallingLLMProvider(script_single_turn)
+        agent.llm = mock_llm_single
+        qa_res_single = agent.ask("蓝牙MTU协商机制是什么？")
+        assert mock_llm_single.call_count == 1, f"期望单轮无 tool_calls 时直接退出，实际调用了 {mock_llm_single.call_count} 轮"
+        assert "512字节" in qa_res_single["answer"]
+        print(f"  ✔ 材料充足时大模型未发起 tool_calls，精准在第 1 轮极速退出 (实际轮次: 1)")
+
+        # 3. 模拟无限 tool_calls 异常场景，验证 MAX_AGENT_LOOPS (6 轮) 安全防线兜底
+        infinite_tool_script = [
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"call_loop_{i}",
+                        "type": "function",
+                        "function": {
+                            "name": "deep_keyword_grep",
+                            "arguments": json.dumps({"term": "vad"})
+                        }
+                    }
+                ],
+                "finish_reason": "tool_calls"
+            }
+            for i in range(10)
+        ]
+        mock_llm_infinite = MockToolCallingLLMProvider(infinite_tool_script)
+        agent.llm = mock_llm_infinite
+        qa_res_inf = agent.ask("测试无限循环安全锁")
+        assert mock_llm_infinite.call_count == 6 + 1, f"期望 6 轮 tools + 1 轮强制兜底收敛，实际调用了 {mock_llm_infinite.call_count} 轮"
+        assert "【安全兜底强制总结回答】" in qa_res_inf["answer"]
+        print(f"  ✔ 面对持续 tool_calls 请求，触发 MAX_AGENT_LOOPS (6 轮) 安全锁上限兜底并优雅收敛退出 (实际调用: {mock_llm_infinite.call_count} 轮)")
+
+        # 还原 agent 的 llm 为 None，恢复骨架模式
+        agent.llm = None
+        agent.intent_router.llm = None
+
         print("\n" + "=" * 65)
-        print("🎉 恭喜！全部 17 项端到端自检测试均 100% 通过！")
+        print("🎉 恭喜！全部 18 项端到端自检测试均 100% 通过！")
         print("=" * 65)
 
     finally:

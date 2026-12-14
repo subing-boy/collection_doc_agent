@@ -53,6 +53,33 @@ class BaseLLMProvider(ABC):
         pass
 
     @abstractmethod
+    def chat_complete_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: str = "auto",
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        同步文本对话补全并支持标准 Function/Tool Calling。
+        
+        :param messages: 标准消息列表（支持 system, user, assistant, tool 角色）
+        :param tools: 符合 OpenAI/DeepSeek 规范的工具描述列表（JSON Schema）
+        :param tool_choice: 工具选择策略（"auto" | "none" | 具体工具配置）
+        :param temperature: 采样温度
+        :param max_tokens: 最大输出 token 数
+        :return: 包含 content, tool_calls, finish_reason, raw_message 的响应字典：
+                 {
+                     "content": Optional[str],
+                     "tool_calls": Optional[List[Dict[str, Any]]],
+                     "finish_reason": str,
+                     "raw_message": Dict[str, Any]
+                 }
+        """
+        pass
+
+    @abstractmethod
     def is_available(self) -> bool:
         """
         健康检查接口

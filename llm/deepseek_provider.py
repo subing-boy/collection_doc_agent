@@ -56,7 +56,28 @@ class DeepSeekProvider(BaseLLMProvider):
         json_mode: bool = False,
     ) -> str:
         """
-        向 DeepSeek 发起聊天补全请求
+        向 DeepSeek 发起常规文本聊天补全请求
+        """
+        res = self.chat_complete_tools(
+            messages=messages,
+            tools=None,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode
+        )
+        return res.get("content") or ""
+
+    def chat_complete_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: str = "auto",
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        json_mode: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        向 DeepSeek 发起支持 Tool Calling (Function Calling) 的聊天补全请求
         """
         # 1. 前置检查：检查 Key 是否已就绪
         if not self.is_available():
@@ -89,6 +110,11 @@ class DeepSeekProvider(BaseLLMProvider):
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
+        # 如果传入了工具集，加入 tools 与 tool_choice
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice
+
         # 4. 执行重试循环
         last_exception = None
         for attempt in range(1, self.max_retries + 1):
@@ -101,8 +127,13 @@ class DeepSeekProvider(BaseLLMProvider):
                     choices = data.get("choices", [])
                     if not choices:
                         raise ValueError("DeepSeek API 返回结果为空 (无 choices 节点)")
-                    content = choices[0].get("message", {}).get("content", "")
-                    return content
+                    msg = choices[0].get("message", {})
+                    return {
+                        "content": msg.get("content"),
+                        "tool_calls": msg.get("tool_calls"),
+                        "finish_reason": choices[0].get("finish_reason", "stop"),
+                        "raw_message": msg
+                    }
                 
                 # 特殊状态码捕获
                 elif response.status_code == 401:

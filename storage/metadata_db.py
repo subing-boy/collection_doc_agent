@@ -12,7 +12,7 @@ import sqlite3
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 
 import config
 
@@ -301,18 +301,31 @@ class MetadataDB:
                 results.append(item)
             return results
 
-    def get_adjacent_chunks(self, doc_id: str, page_or_slide: int, window: int = 1) -> List[Dict[str, Any]]:
+    def get_adjacent_chunks(self, doc_id: str, page_or_slide: Union[int, str], window: int = 1) -> List[Dict[str, Any]]:
         """
         获取指定切片前后连续的邻近章节切片 (用于保证编写复杂需求文档时的上下文连贯完整)
         :param doc_id: 文档 ID
-        :param page_or_slide: 目标切片序号
+        :param page_or_slide: 目标切片序号 (支持 int 或章节定位标识)
         :param window: 前后窗口大小 (默认各取前后 1 块)
         :return: 连续切片列表
         """
-        min_seq = max(1, page_or_slide - window)
-        max_seq = page_or_slide + window
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            try:
+                target_seq = int(page_or_slide)
+            except (ValueError, TypeError):
+                # 若大模型传入的是字符串坐标 (如 "8.1 Phase 1")，反查对应切片的数字序号
+                cursor.execute("""
+                    SELECT page_or_slide FROM document_chunks
+                    WHERE doc_id = ? AND (location_label LIKE ? OR content LIKE ?)
+                    LIMIT 1
+                """, (doc_id, f"%{page_or_slide}%", f"%{page_or_slide}%"))
+                match_row = cursor.fetchone()
+                target_seq = int(match_row["page_or_slide"]) if match_row else 1
+
+            min_seq = max(1, target_seq - int(window))
+            max_seq = target_seq + int(window)
+
             cursor.execute("""
                 SELECT chunk_id, doc_id, source_filename, chunk_type,
                        page_or_slide, location_label, content, vector_json
