@@ -125,6 +125,31 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
                 }
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_document_toc",
+            "description": "读取指定文档的章节大纲目录与页码结构（Table of Contents），仅返回各页或章节的标题层级（location_label），不包含正文段落。\n\n【何时使用】:\n1. 宏观结构咨询：用户询问某篇文档的整体结构、章节编排、报告框架或包含哪些核心模块时（例如：“这份方案分为哪几个部分”、“查看文档大纲目录”）；\n2. 目标章节定位：已确定目标文档（doc_id），但篇幅较长，在深入检索具体段落前，先通过目录大纲快速定位目标主题所在的章节标题或页码范围。\n\n【严禁使用】:\n1. 严禁用于查询具体的技术参数、数值配置、接口定义、代码实现或事实结论，因为大纲仅含标题不含正文细节，查询具体细节必须使用 deep_keyword_grep 或 hybrid_search；\n2. 严禁在尚未获得有效 doc_id 时盲目调用；若未确定具体文档，应先使用 list_knowledge_documents 查看文档清单；\n3. 严禁仅依据大纲标题臆断或推导正文结论。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "doc_id": {
+                        "type": "string",
+                        "description": "目标文档的唯一标识 doc_id（必填）"
+                    },
+                    "keyword_filter": {
+                        "type": "string",
+                        "description": "可选。当章节较多时，用于过滤目录标题的关键词（例如 '架构', '概述'）"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "可选。最多返回的大纲节点数量，默认 50，以保护上下文窗口"
+                    }
+                },
+                "required": ["doc_id"]
+            }
+        }
     }
 ]
 
@@ -624,6 +649,34 @@ class AgentCore:
                 "summary": f"成功获取到 {len(docs)} 篇归档文档元数据清单"
             }, []
 
+        elif tool_name == "read_document_toc":
+            doc_id = str(arguments.get("doc_id", "")).strip()
+            kw_filter = arguments.get("keyword_filter")
+            limit = int(arguments.get("limit", 50))
+            if not doc_id:
+                return {"status": "error", "message": "缺少必填参数 doc_id"}, []
+
+            doc_meta = self.metadata_db.get_document_by_id(doc_id)
+            if not doc_meta:
+                return {"status": "error", "message": f"未找到 doc_id='{doc_id}' 的文档"}, []
+
+            toc_res = self.metadata_db.get_document_toc(doc_id=doc_id, keyword_filter=kw_filter, limit=limit)
+            summary_msg = f"成功获取文档《{doc_meta['original_filename']}》的章节大纲目录（共匹配 {toc_res['total_matched']} 个节点，返回 {toc_res['returned_count']} 个）"
+            if toc_res["truncated"]:
+                summary_msg += " [注意：节点超出上限已截断，可通过 keyword_filter 进一步缩小范围]"
+
+            return {
+                "status": "success",
+                "doc_id": doc_id,
+                "filename": doc_meta["original_filename"],
+                "category": doc_meta["category"],
+                "total_matched": toc_res["total_matched"],
+                "returned_count": toc_res["returned_count"],
+                "truncated": toc_res["truncated"],
+                "toc": toc_res["toc"],
+                "summary": summary_msg
+            }, []
+
         else:
             return {"status": "error", "message": f"未知的工具名称: {tool_name}"}, []
 
@@ -765,10 +818,21 @@ class AgentCore:
                         "summary": tool_result.get("summary", "")
                     })
 
+                    # 防御性上下文窗口保护：限制单个工具返回的 JSON 字符量，防止爆 Token
+                    raw_tool_content = json.dumps(tool_result, ensure_ascii=False)
+                    MAX_TOOL_RESULT_CHARS = 4000
+                    if len(raw_tool_content) > MAX_TOOL_RESULT_CHARS:
+                        safe_tool_content = (
+                            raw_tool_content[:MAX_TOOL_RESULT_CHARS]
+                            + f"\n... [工具输出内容已超出 {MAX_TOOL_RESULT_CHARS} 字符安全上限并执行防御性截断，以保护模型上下文窗口。请使用更具体的查询参数缩小范围]"
+                        )
+                    else:
+                        safe_tool_content = raw_tool_content
+
                     loop_messages.append({
                         "role": "tool",
                         "tool_call_id": tc.get("id", f"call_{fn_name}_{loop_turn}"),
-                        "content": json.dumps(tool_result, ensure_ascii=False)
+                        "content": safe_tool_content
                     })
             else:
                 # 触发 MAX_AGENT_LOOPS 安全锁上限，强制不带 tools 进行最终归纳收敛

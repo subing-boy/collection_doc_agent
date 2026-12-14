@@ -343,6 +343,51 @@ class MetadataDB:
                 results.append(item)
             return results
 
+    def get_document_toc(
+        self,
+        doc_id: str,
+        keyword_filter: Optional[str] = None,
+        limit: int = 50
+    ) -> Dict[str, Any]:
+        """
+        按顺序拉取某篇文档所有切片的页码/章节大纲流 (仅获取大纲结构坐标，不加载大正文与向量)
+        
+        :param doc_id: 文档 ID
+        :param keyword_filter: 可选的章节标题过滤关键词
+        :param limit: 最多返回的节点条数上限 (防上下文膨胀)
+        :return: 包含 total_matched, returned_count, truncated, toc 列表的结构体
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT page_or_slide, location_label
+                FROM document_chunks
+                WHERE doc_id = ?
+                ORDER BY page_or_slide ASC
+            """, (doc_id,))
+            rows = cursor.fetchall()
+
+            toc = []
+            for r in rows:
+                lbl = r["location_label"]
+                if keyword_filter and keyword_filter.lower() not in lbl.lower():
+                    continue
+                toc.append({
+                    "seq": r["page_or_slide"],
+                    "title": lbl
+                })
+
+            total_count = len(toc)
+            truncated = total_count > limit
+            sliced_toc = toc[:limit]
+
+            return {
+                "total_matched": total_count,
+                "returned_count": len(sliced_toc),
+                "truncated": truncated,
+                "toc": sliced_toc
+            }
+
     def get_all_chunks(self) -> List[Dict[str, Any]]:
         """
         加载所有切片数据（包括其向量表示），供向量检索器载入或构建索引

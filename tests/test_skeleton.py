@@ -713,8 +713,103 @@ def run_all_tests():
         agent.llm = None
         agent.intent_router.llm = None
 
+        # --- 测试项 19: 文档大纲目录粗搜工具 read_document_toc 与上下文大小限制测试 ---
+        print("\n[测试 19/19] 执行文档大纲目录粗搜工具 read_document_toc 与上下文大小限制测试...")
+
+        # 1. 验证 A1: 底层元数据表轻量按序拉取大纲流
+        toc_full = agent.metadata_db.get_document_toc(doc_id=real_vad_doc_id, limit=50)
+        assert toc_full["total_matched"] >= 2
+        assert not toc_full["truncated"]
+        assert len(toc_full["toc"]) >= 2
+        assert toc_full["toc"][0]["seq"] <= toc_full["toc"][1]["seq"]
+        print(f"  ✔ [A1] 底层成功按序提取大纲节点流 (总匹配: {toc_full['total_matched']}, 首节点: {toc_full['toc'][0]['title']})")
+
+        # 2. 验证 A2: keyword_filter 章节过滤
+        toc_filtered = agent.metadata_db.get_document_toc(doc_id=real_vad_doc_id, keyword_filter="Phase 1", limit=50)
+        assert toc_filtered["total_matched"] >= 1
+        assert all("Phase 1" in item["title"] for item in toc_filtered["toc"])
+        print("  ✔ [A2] keyword_filter 成功精准命中包含指定词汇的章节大纲")
+
+        # 3. 验证 A3: limit 条数限制与 truncated 截断标识
+        toc_limited = agent.metadata_db.get_document_toc(doc_id=real_vad_doc_id, limit=1)
+        assert toc_limited["returned_count"] == 1
+        assert toc_limited["truncated"] is True
+        print(f"  ✔ [A3] limit 条数限制生效，成功截断并在响应中标注 truncated=True")
+
+        # 4. 验证 A4: 通过 Agent 调度 read_document_toc 工具及通用的上下文防爆截断锁
+        script_toc_call = [
+            # Turn 1: 大模型主动调用 read_document_toc 粗看大纲
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_toc_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_document_toc",
+                            "arguments": json.dumps({"doc_id": real_vad_doc_id, "limit": 2})
+                        }
+                    }
+                ],
+                "finish_reason": "tool_calls"
+            },
+            # Turn 2: 收到大纲后直接给出宏观框架回答
+            {
+                "content": "根据文档大纲，该规范主要分为 Phase 1 与 Phase 2 两个核心阶段。",
+                "tool_calls": None,
+                "finish_reason": "stop"
+            }
+        ]
+        mock_llm_toc = MockToolCallingLLMProvider(script_toc_call)
+        agent.llm = mock_llm_toc
+        agent.intent_router.llm = mock_llm_toc
+
+        toc_qa = agent.ask("查看该传感器规范的大纲目录")
+        assert mock_llm_toc.call_count == 2
+        assert "Phase 1" in toc_qa["answer"]
+        # 验证回填给大模型的消息中包含规范的大纲结构
+        last_turn_msgs = mock_llm_toc.history_records[-1]
+        tool_reply_msg = [m for m in last_turn_msgs if m.get("role") == "tool"][0]
+        tool_json = json.loads(tool_reply_msg["content"])
+        assert tool_json["status"] == "success"
+        assert "toc" in tool_json
+        print("  ✔ [A4-1] Agent Loop 成功调度 read_document_toc 并回填标准化大纲元数据")
+
+        # 验证 A4-2: 极端超大结果触发 MAX_TOOL_RESULT_CHARS (4000 字符) 防御性截断锁
+        script_huge_tool = [
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_huge_1",
+                        "type": "function",
+                        "function": {
+                            "name": "hybrid_search",
+                            "arguments": json.dumps({"query": "测试", "top_k": 20})
+                        }
+                    }
+                ],
+                "finish_reason": "tool_calls"
+            },
+            {
+                "content": "收敛回答",
+                "tool_calls": None,
+                "finish_reason": "stop"
+            }
+        ]
+        mock_llm_huge = MockToolCallingLLMProvider(script_huge_tool)
+        agent.llm = mock_llm_huge
+        agent.ask("超长上下文测试")
+        huge_turn_msgs = mock_llm_huge.history_records[-1]
+        huge_tool_msg = [m for m in huge_turn_msgs if m.get("role") == "tool"][0]
+        assert len(huge_tool_msg["content"]) <= 4200  # 4000字符截断 + 提示后缀
+        print("  ✔ [A4-2] 通用上下文防爆截断锁生效，超大工具结果被严格限制在安全窗口内")
+
+        agent.llm = None
+        agent.intent_router.llm = None
+
         print("\n" + "=" * 65)
-        print("🎉 恭喜！全部 18 项端到端自检测试均 100% 通过！")
+        print("🎉 恭喜！全部 19 项端到端自检测试均 100% 通过！")
         print("=" * 65)
 
     finally:
